@@ -519,13 +519,37 @@ func (dc *DeploymentController) handleErr(ctx context.Context, err error, key st
 	dc.queue.Forget(key)
 }
 
+// matchesDeploymentControllerRef reports whether a controller reference from
+// d's namespace identifies d. Like resolveControllerRef, it ignores APIVersion
+// so references written by older API versions remain valid.
+func matchesDeploymentControllerRef(d *apps.Deployment, ref *metav1.OwnerReference) bool {
+	return ref != nil && ref.Kind == controllerKind.Kind && ref.Name == d.Name && ref.UID == d.UID
+}
+
+// listReplicaSetCandidates returns this Deployment's children and orphans from
+// one namespace snapshot. Keep children with stale labels so ClaimReplicaSets
+// can release them.
+func (dc *DeploymentController) listReplicaSetCandidates(d *apps.Deployment) ([]*apps.ReplicaSet, error) {
+	all, err := dc.rsLister.ReplicaSets(d.Namespace).List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	var candidates []*apps.ReplicaSet
+	for _, rs := range all {
+		// ClaimObject checks only the UID of an existing controller reference.
+		ref := metav1.GetControllerOfNoCopy(rs)
+		if ref == nil || matchesDeploymentControllerRef(d, ref) {
+			candidates = append(candidates, rs)
+		}
+	}
+	return candidates, nil
+}
+
 // getReplicaSetsForDeployment uses ControllerRefManager to reconcile
 // ControllerRef by adopting and orphaning.
 // It returns the list of ReplicaSets that this Deployment should manage.
 func (dc *DeploymentController) getReplicaSetsForDeployment(ctx context.Context, d *apps.Deployment) ([]*apps.ReplicaSet, error) {
-	// List all ReplicaSets to find those we own but that no longer match our
-	// selector. They will be orphaned by ClaimReplicaSets().
-	rsList, err := dc.rsLister.ReplicaSets(d.Namespace).List(labels.Everything())
+	rsList, err := dc.listReplicaSetCandidates(d)
 	if err != nil {
 		return nil, err
 	}

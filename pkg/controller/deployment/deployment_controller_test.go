@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
@@ -285,6 +286,65 @@ func TestSyncDeploymentCreatesReplicaSet(t *testing.T) {
 	f.expectUpdateDeploymentStatusAction(d)
 
 	f.run(ctx, testutil.GetKey(d, t))
+}
+
+func TestSyncDeploymentControllerRefCollision(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	f := newFixture(t)
+	d := newDeployment("foo", 1, nil, ptr.To(intstr.FromInt32(1)), nil, map[string]string{"foo": "bar"})
+	// The wrong owner excludes this RS from Claim. A subsequent Create finds
+	// it under the expected name and must report a collision without scaling it.
+	hash := controller.ComputeHash(&d.Spec.Template, d.Status.CollisionCount)
+	rs := newReplicaSet(d, generateReplicaSetName(d.Name, hash), 3)
+	rs.OwnerReferences[0].Name = "other"
+	f.dLister = append(f.dLister, d)
+	f.rsLister = append(f.rsLister, rs)
+	f.objects = append(f.objects, d, rs)
+
+	f.expectCreateRSAction(rs)
+	f.expectUpdateDeploymentStatusAction(d)
+	f.runExpectError(ctx, testutil.GetKey(d, t), false)
+
+	stored, err := f.client.AppsV1().Deployments(d.Namespace).Get(ctx, d.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := ptr.Deref(stored.Status.CollisionCount, 0); count != 1 {
+		t.Errorf("stored collision count = %d, want 1", count)
+	}
+}
+
+func TestSyncDeploymentCleanupChecksControllerRef(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	f := newFixture(t)
+	d := newDeployment("foo", 1, ptr.To[int32](0), nil, nil, map[string]string{"foo": "bar"})
+	d.Spec.Paused = true
+	current := newReplicaSet(d, "current", 1)
+	old := newReplicaSet(d, "old", 0)
+	other := newReplicaSet(d, "other", 0)
+	other.OwnerReferences[0].Name = "other"
+	for _, rs := range []*apps.ReplicaSet{old, other} {
+		rs.Spec.Template.Spec.Containers = []v1.Container{{Image: "foo/old"}}
+	}
+	f.dLister = append(f.dLister, d)
+	f.rsLister = append(f.rsLister, current, old, other)
+	f.objects = append(f.objects, d, current, old, other)
+	c, _, err := f.newController(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.syncDeployment(ctx, testutil.GetKey(d, t)); err != nil {
+		t.Fatal(err)
+	}
+	var deleted []string
+	for _, action := range f.client.Actions() {
+		if action.Matches("delete", "replicasets") {
+			deleted = append(deleted, action.(core.DeleteAction).GetName())
+		}
+	}
+	if len(deleted) != 1 || deleted[0] != old.Name {
+		t.Errorf("deleted ReplicaSets %v, want only %s", deleted, old.Name)
+	}
 }
 
 func TestSyncDeploymentDontDoAnythingDuringDeletion(t *testing.T) {
@@ -580,6 +640,77 @@ func TestGetReplicaSetsForDeployment(t *testing.T) {
 	}
 }
 
+func TestGetReplicaSetsForDeploymentControllerRef(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	f := newFixture(t)
+	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
+	d.TypeMeta = metav1.TypeMeta{}
+
+	// Keep terminating children, including those with an older API version.
+	child := newReplicaSet(d, "child", 1)
+	child.DeletionTimestamp = ptr.To(metav1.Now())
+	child.OwnerReferences[0].APIVersion = "apps/v1beta1"
+
+	otherNamespace := newReplicaSet(d, "other-namespace", 1)
+	otherNamespace.Namespace = "other"
+	otherUID := newReplicaSet(d, "other-uid", 1)
+	otherUID.OwnerReferences[0].UID = uuid.NewUUID()
+
+	// A non-controller owner does not prevent adoption. Let ClaimReplicaSets
+	// decide that this orphan's labels do not match.
+	orphan := newReplicaSet(d, "orphan", 1)
+	orphan.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "v1", Kind: "ConfigMap", Name: "config", UID: uuid.NewUUID(),
+	}}
+	orphan.Labels = nil
+	// A matching orphan that is already terminating is listed but never adopted.
+	terminatingOrphan := newReplicaSet(d, "terminating-orphan", 1)
+	terminatingOrphan.OwnerReferences = nil
+	terminatingOrphan.DeletionTimestamp = ptr.To(metav1.Now())
+	f.rsLister = append(f.rsLister, child, otherNamespace, otherUID, orphan, terminatingOrphan)
+
+	// A UID match alone must neither claim a matching RS nor release a non-matching one.
+	wrongKind := newReplicaSet(d, "wrong-kind", 1)
+	wrongKind.OwnerReferences[0].Kind = "StatefulSet"
+	wrongName := newReplicaSet(d, "wrong-name", 1)
+	wrongName.OwnerReferences[0].Name = "other"
+	for _, matching := range []*apps.ReplicaSet{wrongKind, wrongName} {
+		nonMatching := matching.DeepCopy()
+		nonMatching.Name += "-other-labels"
+		nonMatching.UID = uuid.NewUUID()
+		nonMatching.Labels = nil
+		f.rsLister = append(f.rsLister, matching, nonMatching)
+	}
+
+	c, _, err := f.newController(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidates, err := c.listReplicaSetCandidates(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := sets.New[string]()
+	for _, rs := range candidates {
+		names.Insert(rs.Name)
+	}
+	want := sets.New(child.Name, orphan.Name, terminatingOrphan.Name)
+	if len(candidates) != want.Len() || !names.Equal(want) {
+		t.Errorf("got candidates %v, want %v", names, want)
+	}
+
+	got, err := c.getReplicaSetsForDeployment(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].UID != child.UID {
+		t.Errorf("got ReplicaSets %v, want only %s", klog.KObjSlice(got), child.Name)
+	}
+	for _, action := range f.client.Actions() {
+		t.Errorf("unexpected %s on %s", action.GetVerb(), action.GetResource().Resource)
+	}
+}
+
 func TestGetReplicaSetsForDeploymentAdoptRelease(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 
@@ -617,6 +748,23 @@ func TestGetReplicaSetsForDeploymentAdoptRelease(t *testing.T) {
 	}
 	if len(rsNames) != 1 || rsNames[0] != rsAdopt.Name {
 		t.Errorf("getReplicaSetsForDeployment() = %v, want [%v]", rsNames, rsAdopt.Name)
+	}
+
+	// ClaimReplicaSets returns the pre-patch objects. Check the actual writes separately.
+	rsClient := f.client.AppsV1().ReplicaSets(d.Namespace)
+	adopted, err := rsClient.Get(ctx, rsAdopt.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref := metav1.GetControllerOf(adopted); ref == nil || ref.Kind != controllerKind.Kind || ref.Name != d.Name || ref.UID != d.UID {
+		t.Errorf("expected %s to be adopted by %s, got controller reference %v", rsAdopt.Name, d.Name, ref)
+	}
+	released, err := rsClient.Get(ctx, rsRelease.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref := metav1.GetControllerOf(released); ref != nil {
+		t.Errorf("expected %s to be released, got controller reference %v", rsRelease.Name, ref)
 	}
 }
 
