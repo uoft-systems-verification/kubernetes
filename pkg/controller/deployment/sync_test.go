@@ -23,6 +23,7 @@ import (
 	"time"
 
 	apps "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -592,6 +593,61 @@ func TestDeploymentController_cleanupDeploymentOrder(t *testing.T) {
 			t.Errorf("expect to delete old replica sets %v, but got %v", test.expectedDeletedRSs, deletedRSs)
 			continue
 		}
+	}
+}
+
+func TestGetNewReplicaSetAlreadyExists(t *testing.T) {
+	deployment := newDeployment("foo", 1, nil, ptr.To(intstr.FromInt32(1)), nil, map[string]string{"foo": "bar"})
+	owner := metav1.NewControllerRef(deployment, controllerKind)
+	wrongName, wrongKind, oldUID := *owner, *owner, *owner
+	wrongName.Name = "other"
+	wrongKind.Kind = "StatefulSet"
+	oldUID.UID = "previous-deployment"
+
+	for _, tc := range []struct {
+		name      string
+		ref       *metav1.OwnerReference
+		collision bool
+	}{
+		{"matching controller", owner, false},
+		{"wrong name", &wrongName, true},
+		{"wrong kind", &wrongKind, true},
+		{"previous deployment", &oldUID, true},
+		{"orphan", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			f := newFixture(t)
+			d := deployment.DeepCopy()
+			hash := controller.ComputeHash(&d.Spec.Template, d.Status.CollisionCount)
+			rs := newReplicaSet(d, generateReplicaSetName(d.Name, hash), 1)
+			if tc.ref == nil {
+				rs.OwnerReferences = nil
+			} else {
+				rs.OwnerReferences[0] = *tc.ref
+			}
+			f.rsLister = append(f.rsLister, rs)
+			f.objects = append(f.objects, d, rs)
+			c, _, err := f.newController(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The initial list missed this RS, but Create collides and Get finds it.
+			got, err := c.getNewReplicaSet(ctx, d, nil, nil, true)
+			stored, getErr := f.client.AppsV1().Deployments(d.Namespace).Get(ctx, d.Name, metav1.GetOptions{})
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			count := ptr.Deref(stored.Status.CollisionCount, 0)
+			if tc.collision {
+				if !errors.IsAlreadyExists(err) || got != nil || count != 1 {
+					t.Errorf("expected a name collision, got RS returned=%t, error=%v, collision count=%d", got != nil, err, count)
+				}
+			} else if err != nil || got == nil || got.UID != rs.UID || count != 0 {
+				t.Errorf("expected reuse of %s, got RS returned=%t, error=%v, collision count=%d", rs.Name, got != nil, err, count)
+			}
+		})
 	}
 }
 
